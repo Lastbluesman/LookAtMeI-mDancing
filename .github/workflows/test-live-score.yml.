@@ -1,0 +1,62 @@
+name: Test API-Football live score
+
+on:
+  workflow_dispatch:  # позволяет запускать workflow вручную из вкладки Actions
+
+jobs:
+  test-live:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Проверка live-матчей Манчестер Юнайтед
+        env:
+          API_FOOTBALL_KEY: ${{ secrets.API_FOOTBALL_KEY }}
+        run: |
+          echo "=== Проверка наличия секрета ==="
+          if [ -z "$API_FOOTBALL_KEY" ]; then
+            echo "ОШИБКА: секрет API_FOOTBALL_KEY пуст или не задан"
+            exit 1
+          fi
+          echo "Секрет найден, длина: ${#API_FOOTBALL_KEY}"
+
+          echo ""
+          echo "=== Live-матчи МЮ (team=33, live=all) ==="
+          RESPONSE=$(curl -sS --connect-timeout 10 --max-time 20 \
+            -H "x-apisports-key: ${API_FOOTBALL_KEY}" \
+            "https://v3.football.api-sports.io/fixtures?team=33&live=all")
+
+          echo "Сырой ответ (первые 2000 символов):"
+          echo "$RESPONSE" | head -c 2000
+          echo ""
+
+          echo ""
+          echo "=== Разбор ответа ==="
+          echo "Количество результатов (results): $(echo "$RESPONSE" | jq -r '.results // "нет поля"')"
+          echo "Ошибки API (errors): $(echo "$RESPONSE" | jq -c '.errors // "нет поля"')"
+
+          LIVE_COUNT=$(echo "$RESPONSE" | jq -r '.results // 0')
+          if [ "$LIVE_COUNT" -eq 0 ]; then
+            echo ""
+            echo "ℹ️ Сейчас МЮ не играет (live=0). Это НЕ ошибка — просто нет активного матча."
+            echo "Проверьте расписание: возможно, следующая игра ещё не началась."
+          else
+            echo ""
+            echo "✅ Найден live-матч:"
+            echo "$RESPONSE" | jq -r '
+              .response[]? |
+              "🔴 \(.teams.home.name) \(.goals.home // 0)–\(.goals.away // 0) \(.teams.away.name) — \(.fixture.status.short) \(.fixture.status.elapsed // 0)′"
+            '
+          fi
+
+          echo ""
+          echo "=== Бонус: следующий матч МЮ (team=33, next=1) ==="
+          curl -sS --connect-timeout 10 --max-time 20 \
+            -H "x-apisports-key: ${API_FOOTBALL_KEY}" \
+            "https://v3.football.api-sports.io/fixtures?team=33&next=1" \
+            | jq -r '.response[0]? | "📅 \(.teams.home.name) — \(.teams.away.name), \(.fixture.date)" // "нет данных о следующем матче"'
+
+          echo ""
+          echo "=== Бонус: последний матч МЮ (team=33, last=1) ==="
+          curl -sS --connect-timeout 10 --max-time 20 \
+            -H "x-apisports-key: ${API_FOOTBALL_KEY}" \
+            "https://v3.football.api-sports.io/fixtures?team=33&last=1" \
+            | jq -r '.response[0]? | "🏁 \(.teams.home.name) \(.goals.home // 0)–\(.goals.away // 0) \(.teams.away.name), \(.fixture.date)" // "нет данных о последнем матче"'
