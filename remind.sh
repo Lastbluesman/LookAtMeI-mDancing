@@ -343,6 +343,123 @@ QUIPS=(
   "Ты справляешься лучше, чем тебе кажется."
 )
 
+# --- NEW: пулы цитат для Манчестер Юнайтед ---
+WIN_QUOTES=(
+  "Вперёд, Красные дьяволы! Великолепная игра!"
+  "Что за чувство! Спасибо фанатам за поддержку. Get in, Red Devils!"
+  "Сегодня “Олд Траффорд” — настоящий “Театр мечтаний”!"
+  "Get innnnn! Красные дьяволы в деле!"
+  "Победа есть победа. И эта — особенно сладкая."
+  "Дьяволы показали характер. Так держать!"
+  "Вот это игра! МЮ в порядке."
+  "Три очка в копилку. Красные дьяволы не сдаются."
+)
+
+LOSS_QUOTES=(
+  "Не стоит расстраиваться, это всего лишь проклятие. Наша удача обязательно изменится!"
+  "Мы начинаем думать, что мы прокляты. Но я всё ещё уверен, что всё наладится."
+  "Иногда удача просто не на нашей стороне. Но мы продолжаем создавать моменты и верить до конца!"
+  "Это всего лишь временные трудности. Красные дьяволы всегда возвращаются сильнее!"
+  "Поражение — не конец. Это урок. И мы его усвоим."
+  "Сегодня не наш день. Завтра будет наш."
+  "Боль проходяща, величие вечно. Вперёд, Юнайтед!"
+  "Не сдаваться. Никогда не сдаваться."
+)
+
+DRAW_QUOTES=(
+  "Ничья — это не поражение. Продолжаем."
+  "Одно очко лучше, чем ноль. Двигаемся дальше."
+  "Бывает и так. Главное — не останавливаться."
+)
+
+# --- NEW: получение футбольных новостей о Манчестер Юнайтед ---
+MANUTD_BLOCK=''
+FOOTBALL_API_URL="https://raw.githubusercontent.com/openfootball/football.json/master/2026-27/en.1.json"
+
+# Функция для вычисления разницы в днях между двумя датами в формате YYYY-MM-DD.
+days_between() {
+  local date1="$1" date2="$2"
+  local epoch1 epoch2
+  epoch1=$(date -d "$date1" +%s 2>/dev/null) || return 1
+  epoch2=$(date -d "$date2" +%s 2>/dev/null) || return 1
+  echo $(( (epoch2 - epoch1) / 86400 ))
+}
+
+# Пытаемся загрузить JSON. Если не удалось — блок остаётся пустым.
+if FOOTBALL_JSON="$(curl -fsS --connect-timeout 5 --max-time 10 "$FOOTBALL_API_URL" 2>/dev/null)"; then
+  # Ищем последний завершённый матч Манчестер Юнайтед.
+  LAST_MATCH_JSON="$(printf '%s' "$FOOTBALL_JSON" | jq -r \
+    --arg team "Manchester United" \
+    --arg today "$TODAY" \
+    '[.matches[] | select((.team1 == $team or .team2 == $team) and (.date < $today) and (.score.ft != null))] | max_by(.date) // empty' 2>/dev/null)"
+  
+  # Ищем следующий запланированный матч.
+  NEXT_MATCH_JSON="$(printf '%s' "$FOOTBALL_JSON" | jq -r \
+    --arg team "Manchester United" \
+    --arg today "$TODAY" \
+    '[.matches[] | select((.team1 == $team or .team2 == $team) and (.date >= $today) and (.score.ft == null))] | min_by(.date) // empty' 2>/dev/null)"
+
+  MANUTD_LINES=()
+
+  # --- Обработка последнего матча: показываем, если прошло <= 2 дней. ---
+  if [[ -n "$LAST_MATCH_JSON" ]]; then
+    LAST_DATE="$(printf '%s' "$LAST_MATCH_JSON" | jq -r '.date')"
+    LAST_TEAM1="$(printf '%s' "$LAST_MATCH_JSON" | jq -r '.team1')"
+    LAST_TEAM2="$(printf '%s' "$LAST_MATCH_JSON" | jq -r '.team2')"
+    LAST_SCORE1="$(printf '%s' "$LAST_MATCH_JSON" | jq -r '.score.ft[0]')"
+    LAST_SCORE2="$(printf '%s' "$LAST_MATCH_JSON" | jq -r '.score.ft[1]')"
+
+    DAYS_SINCE_LAST="$(days_between "$LAST_DATE" "$TODAY" 2>/dev/null || echo 999)"
+    if (( DAYS_SINCE_LAST >= 0 && DAYS_SINCE_LAST <= 2 )); then
+      # Определяем результат для Манчестер Юнайтед.
+      MU_IS_HOME='no'
+      [[ "$LAST_TEAM1" == "Manchester United" ]] && MU_IS_HOME='yes'
+
+      MU_SCORE=-1
+      OPP_SCORE=-1
+      if [[ "$MU_IS_HOME" == 'yes' ]]; then
+        MU_SCORE=$LAST_SCORE1
+        OPP_SCORE=$LAST_SCORE2
+      else
+        MU_SCORE=$LAST_SCORE2
+        OPP_SCORE=$LAST_SCORE1
+      fi
+
+      if (( MU_SCORE > OPP_SCORE )); then
+        QUOTE="$(pick "${WIN_QUOTES[@]}")"
+        EMOJI='🏆'
+      elif (( MU_SCORE < OPP_SCORE )); then
+        QUOTE="$(pick "${LOSS_QUOTES[@]}")"
+        EMOJI='💔'
+      else
+        QUOTE="$(pick "${DRAW_QUOTES[@]}")"
+        EMOJI='🤝'
+      fi
+
+      MANUTD_LINES+=("${EMOJI} <b>Последний матч МЮ:</b> ${LAST_TEAM1} ${LAST_SCORE1}–${LAST_SCORE2} ${LAST_TEAM2}")
+      MANUTD_LINES+=("<i>${QUOTE}</i>")
+    fi
+  fi
+
+  # --- Обработка следующего матча: показываем, если до него <= 3 дней. ---
+  if [[ -n "$NEXT_MATCH_JSON" ]]; then
+    NEXT_DATE="$(printf '%s' "$NEXT_MATCH_JSON" | jq -r '.date')"
+    NEXT_TEAM1="$(printf '%s' "$NEXT_MATCH_JSON" | jq -r '.team1')"
+    NEXT_TEAM2="$(printf '%s' "$NEXT_MATCH_JSON" | jq -r '.team2')"
+
+    DAYS_UNTIL_NEXT="$(days_between "$TODAY" "$NEXT_DATE" 2>/dev/null || echo 999)"
+    if (( DAYS_UNTIL_NEXT >= 0 && DAYS_UNTIL_NEXT <= 3 )); then
+      NEXT_DATE_DISPLAY="$(date -d "$NEXT_DATE" +'%d.%m.%Y' 2>/dev/null || echo "$NEXT_DATE")"
+      MANUTD_LINES+=("📅 <b>Следующий матч МЮ:</b> ${NEXT_TEAM1} — ${NEXT_TEAM2}, ${NEXT_DATE_DISPLAY}")
+    fi
+  fi
+
+  # Собираем блок, если есть хотя бы одна строка.
+  if (( ${#MANUTD_LINES[@]} > 0 )); then
+    MANUTD_BLOCK="$(printf '%s\n' "${MANUTD_LINES[@]}")"
+  fi
+fi
+
 # --- Moscow weather (Open-Meteo, no API key required) ---
 WEATHER_JSON="$(curl -fsS --connect-timeout 6 --max-time 12 \
   'https://api.open-meteo.com/v1/forecast?latitude=55.7558&longitude=37.6173&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m&timezone=Europe%2FMoscow' 2>/dev/null || true)"
@@ -438,6 +555,8 @@ ${HYPE}
 
 ${FOOTBALL_LINE}
 
+${MANUTD_BLOCK}
+
 ${BEER}
 
 __JOKE_BLOCK__
@@ -462,6 +581,8 @@ ${MID}
 
 ${FOOTBALL_LINE}
 
+${MANUTD_BLOCK}
+
 ${BEER}
 
 __JOKE_BLOCK__
@@ -484,6 +605,10 @@ ${EVENING_Q}
 
 📅 ${DATE_STR} — ${CYCLE_CONTEXT}
 Завтра — ${TOMORROW}.${TOMORROW_FOOTBALL}
+
+${FOOTBALL_LINE}
+
+${MANUTD_BLOCK}
 
 ${BEER}
 
