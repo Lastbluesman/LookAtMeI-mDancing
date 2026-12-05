@@ -1,15 +1,16 @@
 name: Telegram Reminders
 
 on:
+  # GitHub Actions cron is UTC: 05:00–18:00 UTC = 08:00–21:00 Moscow time.
+  # The script itself decides whether this hour is one of today's 3 reminder slots.
   schedule:
-    # Каждый час с 08:00 до 21:00 по Москве (05:00–18:00 UTC).
-    # Скрипт отправляет сообщение только в три выбранных часа.
     - cron: '0 5-18 * * *'
 
+  # Manual run: restore the dropdown with all supported modes.
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Выбери режим запуска'
+        description: 'auto = normal schedule; choose a reminder or test'
         required: true
         default: auto
         type: choice
@@ -27,23 +28,32 @@ jobs:
   remind:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install dependencies
+      - name: Check runtime
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends curl jq python3
+          set -euo pipefail
+          command -v bash
+          command -v curl
+          command -v jq
+          command -v python3
+          bash --version | head -n 1
+          curl --version | head -n 1
+          jq --version
+          python3 --version
 
       - name: Run reminder
+        shell: bash
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TESTER_CHAT_ID: ${{ secrets.TELEGRAM_TESTER_CHAT_ID }}
-          FORCE_MODE: ${{ inputs.mode || 'auto' }}
+          FORCE_MODE: ${{ github.event.inputs.mode || 'auto' }}
         run: |
-          chmod +x ./remind.sh
-          echo "Manual/scheduled mode: '${FORCE_MODE}'"
-          ./remind.sh "${FORCE_MODE}"
+          set -euo pipefail
+          echo "Workflow event: $GITHUB_EVENT_NAME"
+          echo "Selected mode: $FORCE_MODE"
+          bash ./remind.sh "$FORCE_MODE"
