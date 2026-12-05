@@ -1,110 +1,96 @@
+#!/usr/bin/env bash
+# Telegram reminders — rebuilt from the original working script.
+# Time zone: Europe/Moscow. Keep BASE_DATE unchanged unless the shift cycle changes.
+set -uo pipefail
+
+BASE_DATE="2026-11-16"
+REQUESTED_MODE="${1:-${FORCE_MODE:-auto}}"
+REQUESTED_MODE="$(printf '%s' "$REQUESTED_MODE" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+[[ -n "$REQUESTED_MODE" ]] || REQUESTED_MODE="auto"
+
+# Required runtime tools. GitHub ubuntu-latest normally provides all of them.
+for command_name in curl jq python3 date awk; do
+  if ! command -v "$command_name" >/dev/null 2>&1; then
+    printf 'ERROR: required command is missing: %s\n' "$command_name" >&2
+    exit 1
+  fi
+done
+
+# Check the bot token before making any network request.
+if [[ -z "${TELEGRAM_BOT_TOKEN:-}" ]]; then
+  echo 'ERROR: TELEGRAM_BOT_TOKEN is empty. Check the existing GitHub Secret name.' >&2
+  exit 1
+fi
+
+# Read Moscow time once so all date/time fields in one message are consistent.
+TODAY="$(TZ=Europe/Moscow date +%Y-%m-%d)"
+NOW_HHMMSS="$(TZ=Europe/Moscow date +%H:%M:%S)"
+DOW="$(TZ=Europe/Moscow date +%u)"
+HOUR="$(TZ=Europe/Moscow date +%-H)"
+SEED="$(TZ=Europe/Moscow date +%Y%m%d)"
+DAY_NUM="$(TZ=Europe/Moscow date +%-d)"
+MONTH_NUM="$(TZ=Europe/Moscow date +%-m)"
+
+if ! BASE_EPOCH="$(date -d "$BASE_DATE" +%s 2>/dev/null)"; then
+  echo "ERROR: BASE_DATE is invalid: $BASE_DATE" >&2
+  exit 1
+fi
+TODAY_EPOCH="$(date -d "$TODAY" +%s)"
+DAYS_SINCE=$(( (TODAY_EPOCH - BASE_EPOCH) / 86400 ))
+CYCLE_POS=$(( (DAYS_SINCE % 6 + 6) % 6 ))
+if (( CYCLE_POS < 3 )); then IS_WORK_DAY='yes'; else IS_WORK_DAY='no'; fi
+
+# Keep the original deterministic daily random hours: 08–10, 13–15, 20–21 MSK.
+MORNING_H="$(printf '%s 1\n' "$SEED" | awk '{ srand($1+$2); print 8+int(rand()*3) }')"
+AFTERNOON_H="$(printf '%s 2\n' "$SEED" | awk '{ srand($1+$2); print 13+int(rand()*3) }')"
+EVENING_H="$(printf '%s 3\n' "$SEED" | awk '{ srand($1+$2); print 20+int(rand()*2) }')"
+
+printf 'Today: %s | MSK hour: %s | dow: %s | cycle_pos: %s | work: %s\n' "$TODAY" "$HOUR" "$DOW" "$CYCLE_POS" "$IS_WORK_DAY"
+printf 'Slots (MSK): morning=%s afternoon=%s evening=%s\n' "$MORNING_H" "$AFTERNOON_H" "$EVENING_H"
+
+IS_TEST_RUN='no'
+case "$REQUESTED_MODE" in
+  auto)
+    if (( HOUR == MORNING_H )); then MODE='morning'
+    elif (( HOUR == AFTERNOON_H )); then MODE='afternoon'
+    elif (( HOUR == EVENING_H )); then MODE='evening'
+    else
+      echo 'No reminder scheduled for this Moscow hour. Skipping successfully.'
+      exit 0
     fi
-
-    MSG="$(pick "${AFTERNOON_OPENER[@]}")
-
-📅 ${DATE_STR} — ${CYCLE_CONTEXT}
-
-${MID}
-
-${FOOTBALL_LINE}
-
-${BEER}
-
-__JOKE_BLOCK__
-
-${WEATHER_LINE}
-
-${TIP}
-
-<i>${QUIP}</i>
-
-⏰ ${NOW_HHMMSS} МСК"
-
     ;;
-
-  evening)
-    if [ "$IS_WORK_DAY" = "yes" ]; then BEER="$(pick "${BEER_EVENING_WORK[@]}")"
-    else BEER="$(pick "${BEER_EVENING_OFF[@]}")"; fi
-
-    MSG="$(pick "${EVENING_OPENER[@]}")
-
-$(pick "${EVENING_QUESTION[@]}")
-
-📅 ${DATE_STR} — ${CYCLE_CONTEXT}
-Завтра — ${TOMORROW}.${TOMORROW_FOOTBALL}
-
-${BEER}
-
-__JOKE_BLOCK__
-
-${WEATHER_LINE}
-
-${TIP}
-
-<i>${QUIP}</i>
-
-⏰ ${NOW_HHMMSS} МСК${MONTH_END}"
-
+  morning|afternoon|evening)
+    MODE="$REQUESTED_MODE"
+    ;;
+  test)
+    MODE='morning'
+    IS_TEST_RUN='yes'
+    ;;
+  *)
+    printf "ERROR: unknown mode '%s'. Allowed: auto, morning, afternoon, evening, test.\n" "$REQUESTED_MODE" >&2
+    exit 2
     ;;
 esac
 
-# Подбираем шутку целиком: если подпись с ней превышает лимит Telegram,
-# запрашиваем следующую. Ничего не обрезаем. Если подходящей нет — пропускаем шутку.
-JOKE_BLOCK=""
-for attempt in $(seq 1 12); do
-  JOKE_RAW=$(curl -fsS --connect-timeout 4 --max-time 8 \
-    "https://rzhunemogu.ru/api/randjson?CType=1" 2>/dev/null \
-    | jq -r '.content // empty' 2>/dev/null || true)
-
-  [ -z "$JOKE_RAW" ] && continue
-  JOKE_ESCAPED=$(html_escape "$JOKE_RAW")
-  CANDIDATE_BLOCK="😄 <b>Шутка дня:</b>
-${JOKE_ESCAPED}"
-  CANDIDATE_MSG="${MSG/__JOKE_BLOCK__/$CANDIDATE_BLOCK}"
-
-  if [ "$(caption_fits "$CANDIDATE_MSG")" = "yes" ]; then
-    JOKE_BLOCK="$CANDIDATE_BLOCK"
-    MSG="$CANDIDATE_MSG"
-    break
+# Normal reminders preserve the original behavior: send to both configured chats.
+# Test sends only to the tester chat so it cannot spam the main chat.
+RECIPIENT_CHAT_IDS=()
+if [[ "$IS_TEST_RUN" == 'yes' ]]; then
+  if [[ -z "${TELEGRAM_TESTER_CHAT_ID:-}" ]]; then
+    echo 'ERROR: test mode requires TELEGRAM_TESTER_CHAT_ID. The secret name is unchanged.' >&2
+    exit 1
   fi
-done
-
-# Если ни одна шутка не поместилась, отправляем сообщение без неё.
-if [ -z "$JOKE_BLOCK" ]; then
-  MSG="${MSG/__JOKE_BLOCK__/}"
+  RECIPIENT_CHAT_IDS+=("$TELEGRAM_TESTER_CHAT_ID")
+else
+  [[ -n "${TELEGRAM_CHAT_ID:-}" ]] && RECIPIENT_CHAT_IDS+=("$TELEGRAM_CHAT_ID")
+  [[ -n "${TELEGRAM_TESTER_CHAT_ID:-}" ]] && RECIPIENT_CHAT_IDS+=("$TELEGRAM_TESTER_CHAT_ID")
 fi
-
-# Проверяем лимит обычного сообщения Telegram (4096 UTF-16 code units).
-TEXT_FITS=$(python3 -c 'import sys,re,html; t=html.unescape(re.sub(r"<[^>]*>", "", sys.argv[1])); print("yes" if len(t.encode("utf-16-le")) // 2 <= 4096 else "no")' "$MSG")
-if [ "$TEXT_FITS" != "yes" ]; then
-  echo "ERROR: generated message exceeds Telegram's 4096-character text limit." >&2
+if (( ${#RECIPIENT_CHAT_IDS[@]} == 0 )); then
+  echo 'ERROR: no recipient chat ID is configured. Check TELEGRAM_CHAT_ID / TELEGRAM_TESTER_CHAT_ID.' >&2
   exit 1
 fi
+printf 'Selected mode: %s | test: %s | recipients: %s\n' "$MODE" "$IS_TEST_RUN" "${#RECIPIENT_CHAT_IDS[@]}"
 
-# При длинном тексте отправляем фото отдельно, затем полный текст.
-# Если фото не отправилось, обязательно пробуем отправить текст вместо него.
-SEND_FAILED=0
-for CHAT_ID in "${RECIPIENT_CHAT_IDS[@]}"; do
-  if [ "$(caption_fits "$MSG")" = "yes" ]; then
-    if ! send_photo_to_chat "$CHAT_ID" "$CAT_URL" "$MSG"; then
-      echo "Photo with caption failed; sending the reminder as text to chat ${CHAT_ID}." >&2
-      if ! send_message_to_chat "$CHAT_ID" "$MSG"; then
-        SEND_FAILED=1
-      fi
-    fi
-  else
-    if ! send_photo_to_chat "$CHAT_ID" "$CAT_URL" ""; then
-      echo "Photo without caption failed; continuing with text message." >&2
-    fi
-    if ! send_message_to_chat "$CHAT_ID" "$MSG"; then
-      SEND_FAILED=1
-    fi
-  fi
-done
-
-if [ "$SEND_FAILED" -ne 0 ]; then
-  echo "ERROR: one or more recipients did not receive the reminder." >&2
-  exit 1
-fi
-
-echo "Reminder workflow finished for mode: $MODE (test run: $IS_TEST_RUN)"
+# Telegram API helpers. API-level errors are checked, not just curl exit status.
+send_message_to_chat() {
+  local chat_id="$1" message="$2" response
