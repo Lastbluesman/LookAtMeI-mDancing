@@ -3,31 +3,36 @@ name: Telegram Reminders
 on:
   schedule:
     # Каждый час 05:00–18:00 UTC = 08:00–21:00 МСК.
-    # Скрипт сам решает, слать ли сообщение (3 рандомных часа в день).
+    # Скрипт сам решает, отправлять ли сообщение в этот час.
     - cron: '0 5-18 * * *'
+
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Принудительный режим (пусто = обычная логика)'
+        description: 'Пусто — обычная логика; test — тестовое сообщение; либо morning/afternoon/evening'
         required: false
         default: ''
-        type: choice
-        options:
-          - ''
-          - morning
-          - afternoon
-          - evening
+        type: string
 
 jobs:
   remind:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl jq python3
+
       - name: Run reminder
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TELEGRAM_TESTER_CHAT_ID: ${{ secrets.TELEGRAM_TESTER_CHAT_ID }}
+          FORCE_MODE: ${{ github.event.inputs.mode || '' }}
         run: |
           chmod +x ./remind.sh
-          ./remind.sh "${{ github.event.inputs.mode }}"
+          echo "Selected mode: '${FORCE_MODE}'"
+          ./remind.sh "${FORCE_MODE}"
