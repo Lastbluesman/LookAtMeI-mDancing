@@ -94,3 +94,465 @@ printf 'Selected mode: %s | test: %s | recipients: %s\n' "$MODE" "$IS_TEST_RUN" 
 # Telegram API helpers. API-level errors are checked, not just curl exit status.
 send_message_to_chat() {
   local chat_id="$1" message="$2" response
+  if ! response="$(curl -sS --connect-timeout 8 --max-time 25 \
+      -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+      --data-urlencode "chat_id=${chat_id}" \
+      --data-urlencode "text=${message}" \
+      --data-urlencode 'parse_mode=HTML' 2>&1)"; then
+    printf 'ERROR: sendMessage network error for chat %s: %s\n' "$chat_id" "$response" >&2
+    return 1
+  fi
+  if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+    printf 'ERROR: Telegram sendMessage rejected for chat %s: %s\n' "$chat_id" "$response" >&2
+    return 1
+  fi
+  printf 'Text message sent to chat %s.\n' "$chat_id"
+  return 0
+}
+
+send_photo_to_chat() {
+  local chat_id="$1" photo_url="$2" caption="${3:-}" response
+  if ! response="$(curl -sS --connect-timeout 8 --max-time 35 \
+      -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto" \
+      -F "chat_id=${chat_id}" \
+      -F "photo=${photo_url}" \
+      -F "caption=${caption}" \
+      -F 'parse_mode=HTML' 2>&1)"; then
+    printf 'WARNING: sendPhoto network error for chat %s: %s\n' "$chat_id" "$response" >&2
+    return 1
+  fi
+  if ! printf '%s' "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+    printf 'WARNING: Telegram sendPhoto rejected for chat %s: %s\n' "$chat_id" "$response" >&2
+    return 1
+  fi
+  printf 'Photo message sent to chat %s.\n' "$chat_id"
+  return 0
+}
+
+pick() {
+  local -a values=("$@")
+  local count=${#values[@]}
+  (( count > 0 )) || return 1
+  printf '%s' "${values[RANDOM % count]}"
+}
+
+# HTML-escape text received from external services before embedding it in Telegram HTML.
+html_escape() {
+  python3 -c 'import html,sys; print(html.escape(sys.stdin.read(), quote=False), end="")'
+}
+
+# Telegram caption limit is 1024 UTF-16 code units after HTML entities/tags are parsed.
+caption_fits() {
+  python3 - "$1" <<'PY_CAPTION'
+import html, re, sys
+value = re.sub(r"</?[A-Za-z][^>]*>", "", sys.argv[1])
+value = html.unescape(value)
+units = len(value.encode("utf-16-le")) // 2
+print("yes" if units <= 1024 else "no")
+PY_CAPTION
+}
+
+# --- Date labels ---
+DOW_NAMES=('Понедельник' 'Вторник' 'Среда' 'Четверг' 'Пятница' 'Суббота' 'Воскресенье')
+MONTHS=('января' 'февраля' 'марта' 'апреля' 'мая' 'июня' 'июля' 'августа' 'сентября' 'октября' 'ноября' 'декабря')
+DAY_NAME="${DOW_NAMES[$((DOW-1))]}"
+MONTH_NAME="${MONTHS[$((MONTH_NUM-1))]}"
+DATE_STR="${DAY_NAME}, ${DAY_NUM} ${MONTH_NAME}"
+
+# --- Пулы фраз ---
+
+GREETINGS=(
+  "☀️ Хорошего дня!"
+  "🌅 Доброе утро, боец."
+  "👋 Новый день — новые возможности."
+  "☕ Утро. Кофе. Поехали."
+  "🌞 Подъём — день уже начался."
+  "🔥 Просыпайся, день ждёт."
+  "🌤 С добрым утром. Ты справишься."
+  "🎯 Утро. Ставим цели, идём вперёд."
+  "🍳 Завтрак, кофе, план. Классика."
+  "🚀 Поехали. День обещает быть интересным."
+)
+
+HYPE_WORK=(
+  "Смена не убежит. Ты тоже."
+  "Ну что, вперёд. Работа ждёт."
+  "Держись, брат. Ты знаешь, что делать."
+  "Смена длинная. Ты — сильный. Всё сходится."
+  "Соберись. Вечером будет за что себя похвалить."
+  "Помни: работу работу, а голову включай."
+  "Смена сегодня, пиво вечером. Приоритеты расставлены."
+  "Ты уже делал это раньше. Сделаешь и сейчас."
+)
+
+HYPE_OFF=(
+  "Свобода! Не растранжирь её на диван целиком."
+  "Три дня свободы. Начни с чего-то хорошего."
+  "Выходной — это святое. Но и полезное никто не отменял."
+  "Сделай сегодня хотя бы одно дело из списка. Остальное — потом."
+  "Не обязательно быть продуктивным. Достаточно быть в порядке."
+  "Выходной, а значит — ты сам решаешь, как его провести."
+  "Позволь себе ничего не делать. Это тоже план."
+  "Отдых — это не лень. Это инвестиция в следующую смену."
+)
+
+BEER_WORK=(
+  "Смена 09:00–21:00. Вечером заслужил холодное пиво. 🍺"
+  "Работай, а холодное пиво вечером никуда не денется. 🍺"
+  "Смена длинная, но пиво уже в холодильнике. 🍺"
+  "Главное — дожить до вечера. Холодное пиво ждёт. 🍺"
+  "Сегодня смена. А вечером — пиво. Приоритеты ясны. 🍺"
+  "Работа — не волк, а пиво — холодное. 🍺"
+  "Пиво вечером будет вкуснее, если смена пройдёт нормально. 🍺"
+  "Ты на смене. Пиво — дома. Оно ждёт. 🍺"
+  "Держись. Награда в холодильнике. 🍺"
+  "Одна мысль на весь день: холодное пиво вечером. 🍺"
+)
+
+BEER_OFF=(
+  "День свободный. Холодное пиво уже ждёт. 🍺"
+  "Выходной. Пиво — это план на день. 🍺"
+  "Ничего не должен. Пиво открывается само. 🍺"
+  "Сегодня можно и с утра, но лучше вечером. Пиво в холодильнике. 🍺"
+  "Отдых — это святое. Пиво — его часть. 🍺"
+  "День для себя. Начни с кофе, закончи пивом. 🍺"
+  "Пиво в выходной — это не привычка, это ритуал. 🍺"
+  "Холодное пиво сегодня ощущается особенно правильно. 🍺"
+  "Свободный день. Пиво заслужил просто за то, что дожил. 🍺"
+  "Выходной без пива — деньги на ветер. 🍺"
+)
+
+AFTERNOON_OPENER=(
+  "🌤 Дневной чек-ин."
+  "🌥 Середина дня. Как ты?"
+  "📋 Быстрая сверка на середину дня."
+  "⏳ Половина дня позади."
+  "🔎 Промежуточная проверка."
+  "🎯 Дневной статус."
+  "☕ Пауза на 30 секунд. Как дела?"
+  "📞 Друг звонит узнать, как ты."
+)
+
+AFTERNOON_WORK=(
+  "Середина смены. Что осталось до конца?"
+  "Смена в разгаре. Как продвигается?"
+  "До конца смены ещё есть время. Всё под контролем?"
+  "Что-то подотстало? Можно наверстать."
+  "Проверь: ничего важного не забыл?"
+  "Если устал — это нормально. Дыши."
+  "Не забудь поесть по-человечески. Не только кофе."
+  "Половина смены. Держи темп."
+)
+
+AFTERNOON_OFF=(
+  "Середина свободного дня. Что уже сделал?"
+  "День идёт. Что осталось из планов?"
+  "Успеваешь? Или уже пиво?"
+  "Что-то сделал полезное? Хорошо. Что осталось?"
+  "Половина выходного позади. Как оно?"
+  "Не торопись. У тебя ещё весь день."
+  "Если ничего не сделал — тоже вариант. Не кори себя."
+  "Свободный полдень. Как хочешь его провести?"
+)
+
+BEER_AFTERNOON=(
+  "Пиво холодное? 🍺"
+  "Пиво ещё в холодильнике? Пусть охлаждается. 🍺"
+  "Не забудь: пиво на вечер. 🍺"
+  "Холодное пиво — ждёт своего часа. 🍺"
+  "Пиво не убежит. 🍺"
+  "Проверь, что пиво в холодильнике. Это важно. 🍺"
+  "До вечера далеко, но пиво уже ждёт. 🍺"
+  "Мысль на вторую половину дня: пиво. 🍺"
+)
+
+EVENING_OPENER=(
+  "🌙 Итоги дня."
+  "🌃 День закрывается."
+  "🌌 Вечер. Время подвести черту."
+  "📊 Что было — то было. Итоги."
+  "🕯 Тихо, спокойно, подводим итоги."
+  "🎬 Конец дня. Разбор полётов."
+  "🍺 Вечер. Пиво. Разговор."
+  "🌆 День закончился. Как он прошёл?"
+)
+
+EVENING_QUESTION=(
+  "Как прошло?"
+  "Что сегодня удалось?"
+  "Доволен днём?"
+  "Что получилось, что нет?"
+  "Какие выводы?"
+  "Оцени день по десятибалльной."
+  "Что бы сделал иначе?"
+  "Что сегодня тебя порадовало?"
+)
+
+BEER_EVENING_WORK=(
+  "Смена подходит к концу — холодное пиво заслужено. 🍺"
+  "Работа сделана, пиво — награда. 🍺"
+  "Всё, рабочий день закрыт. Пиво. 🍺"
+  "Ты дожил. Пиво ждёт. 🍺"
+  "Смена закончилась, начинается пиво. 🍺"
+  "Всё, отбой по работе. Открывай. 🍺"
+  "Смена позади. Пиво — впереди. 🍺"
+  "Ты выжил. Это уже повод. 🍺"
+)
+
+BEER_EVENING_OFF=(
+  "Пиво холодное? Тогда почему ещё не открыл. 🍺"
+  "Выходной день — пиво заслужено. 🍺"
+  "Вечер выходного. Пиво. И никаких дел. 🍺"
+  "Расслабься, ты в выходном. Пиво уже холодное. 🍺"
+  "Пиво? Пиво. 🍺"
+  "Идеальный вечер: пиво и ничего не делать. 🍺"
+  "Выходной вечер — это святое. Пиво открывай. 🍺"
+  "Если не знаешь, что делать — открой пиво. 🍺"
+)
+
+TIPS=(
+  "💡 Не забивай весь вечер делами. Оставь час на себя."
+  "💡 Сон — часть тренировки. Не жертвуй им."
+  "💡 Если что-то тянется месяц — либо делай, либо вычеркни."
+  "💡 Усталость — это не повод, а сигнал."
+  "💡 Одну задачу — сделай сегодня. Одну — перенеси осознанно."
+  "💡 20 минут тишины дают больше, чем 2 часа соцсетей."
+  "💡 Ты не обязан быть продуктивным 24/7."
+  "💡 Завтра новый день, не тяни туда хвосты."
+  "💡 Сделал — отметь. Не сделал — забудь. Не тащи."
+  "💡 Дыши глубже. Это бесплатно и работает."
+  "💡 Вода. Просто выпей стакан воды."
+  "💡 10 минут на воздухе полезнее часа в телефоне."
+  "💡 Если перегруз — это сигнал, а не повод терпеть."
+  "💡 Кофе после 16:00 — плохая идея."
+  "💡 Улыбнись. Даже если никто не видит."
+)
+
+QUIPS=(
+  "Кстати, ты вообще молодец, что до этого дожил."
+  "Если что — я в тебя верю. Не подведи."
+  "Улыбнись хотя бы раз сегодня. Хотя бы мне."
+  "Ты там как, вообще? Работаешь или страдаешь?"
+  "Ты заслужил перерыв. Даже если не сделал ничего."
+  "Напоминаю: ты не робот. Хотя иногда полезно."
+  "Если всё идёт не по плану — это повод его поменять."
+  "Не буду грузить. Просто напомнил, что ты красавчик."
+  "Холодное пиво не бесконечное. Но пока есть."
+  "Держись. Или не держись — главное не сдавайся."
+  "Всё получится. Или не всё. Но что-то — точно."
+  "Ты справляешься лучше, чем тебе кажется."
+)
+
+# --- Moscow weather (Open-Meteo, no API key required) ---
+WEATHER_JSON="$(curl -fsS --connect-timeout 6 --max-time 12 \
+  'https://api.open-meteo.com/v1/forecast?latitude=55.7558&longitude=37.6173&current=temperature_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m&timezone=Europe%2FMoscow' 2>/dev/null || true)"
+WEATHER_LINE='🌦 <b>Погода в Москве:</b> сейчас нет данных.'
+if [[ -n "$WEATHER_JSON" ]]; then
+  WEATHER_LINE="$(printf '%s' "$WEATHER_JSON" | jq -r '
+    .current as $c |
+    if ($c == null or $c.temperature_2m == null) then empty else
+      ($c.weather_code // -1) as $w |
+      (if $w == 0 then "ясно"
+       elif $w <= 3 then "переменная облачность"
+       elif $w == 45 or $w == 48 then "туман"
+       elif $w >= 51 and $w <= 57 then "морось"
+       elif $w >= 61 and $w <= 67 then "дождь"
+       elif $w >= 71 and $w <= 77 then "снег"
+       elif $w >= 80 and $w <= 82 then "ливень"
+       elif $w == 85 or $w == 86 then "снегопад"
+       elif $w >= 95 then "гроза"
+       else "погодные условия уточняются" end) as $description |
+      "🌦 <b>Погода в Москве:</b> \($description), \(($c.temperature_2m // 0) | round)°C (ощущается как \(($c.apparent_temperature // $c.temperature_2m // 0) | round)°C), ветер \(($c.wind_speed_10m // 0) | round) км/ч, осадки \($c.precipitation // 0) мм."
+    end
+  ' 2>/dev/null || true)"
+  [[ -n "$WEATHER_LINE" ]] || WEATHER_LINE='🌦 <b>Погода в Москве:</b> сейчас нет данных.'
+fi
+
+# Random daily cat photo. If Cataas metadata is unavailable, use its direct random-cat URL.
+CAT_ID="$(curl -fsS --connect-timeout 5 --max-time 10 'https://cataas.com/cat?json=true' 2>/dev/null | jq -r '._id // .id // empty' 2>/dev/null || true)"
+if [[ -n "$CAT_ID" ]]; then CAT_URL="https://cataas.com/cat/${CAT_ID}"
+else CAT_URL='https://cataas.com/cat?width=900'
+fi
+printf 'Cat image source: %s\n' "$CAT_URL"
+
+TIP="$(pick "${TIPS[@]}")"
+QUIP="$(pick "${QUIPS[@]}")"
+
+# --- Work/rest cycle context ---
+if [[ "$IS_WORK_DAY" == 'yes' ]]; then
+  SHIFTS_LEFT=$((2-CYCLE_POS))
+  if (( SHIFTS_LEFT == 0 )); then CYCLE_CONTEXT='Последняя смена из трёх. После неё — 3 выходных.'
+  elif (( SHIFTS_LEFT == 1 )); then CYCLE_CONTEXT='Смена 2/3. Ещё одна — и на выходные.'
+  else CYCLE_CONTEXT='Смена 1/3. Впереди ещё две смены.'
+  fi
+else
+  OFF_LEFT=$((5-CYCLE_POS))
+  if (( OFF_LEFT == 0 )); then CYCLE_CONTEXT='Последний выходной. Завтра снова на работу.'
+  elif (( OFF_LEFT == 1 )); then CYCLE_CONTEXT='Второй выходной. Остался ещё один день свободы.'
+  else CYCLE_CONTEXT='Первый выходной. Впереди ещё два дня.'
+  fi
+fi
+
+# --- Football reminders (original schedule logic) ---
+TOMORROW_POS=$(((CYCLE_POS+1)%6))
+FOOTBALL_LINE=''
+case "$DOW" in
+  5) FOOTBALL_LINE='⚽ <b>Сегодня футбол в 19:00.</b> Выходить ~18:20.' ;;
+  6)
+    if (( TOMORROW_POS >= 3 )); then FOOTBALL_LINE='⚽ Завтра футбол 14:00–16:00.'
+    else FOOTBALL_LINE='⚽ Завтра воскресенье, но рабочая смена — футбол пропускаешь.'; fi
+    ;;
+  7)
+    if [[ "$IS_WORK_DAY" == 'no' ]]; then FOOTBALL_LINE='⚽ <b>Сегодня футбол 14:00–16:00.</b> Подъём в 12:00.'
+    else FOOTBALL_LINE='⚽ Сегодня футбол пропускаешь (смена). Следующий — в пятницу.'; fi
+    ;;
+  4) FOOTBALL_LINE='⚽ Завтра футбол в 19:00. Готовь форму.' ;;
+  1) FOOTBALL_LINE='⚽ До футбола в пятницу — 4 дня.' ;;
+  2) FOOTBALL_LINE='⚽ До футбола в пятницу — 3 дня.' ;;
+  3) FOOTBALL_LINE='⚽ До футбола в пятницу — 2 дня.' ;;
+esac
+
+if (( TOMORROW_POS < 3 )); then TOMORROW='рабочая смена'; else TOMORROW='выходной'; fi
+TOMORROW_DOW=$(((DOW%7)+1))
+TOMORROW_FOOTBALL=''
+if (( TOMORROW_DOW == 5 )); then TOMORROW_FOOTBALL=$'\n⚽ Завтра футбол в 19:00.'
+elif (( TOMORROW_DOW == 7 && TOMORROW_POS >= 3 )); then TOMORROW_FOOTBALL=$'\n⚽ Завтра футбол 14:00–16:00.'
+fi
+TOMORROW_DAY="$(date -d "$TODAY + 1 day" +%d)"
+if [[ "$TOMORROW_DAY" == '01' ]]; then
+  MONTH_END=$'\n\n🔧 <b>Конец месяца</b>: сделай коммит в репозиторий, чтобы GitHub не отключил расписание.'
+else MONTH_END=''
+fi
+
+# --- Build the selected reminder ---
+case "$MODE" in
+  morning)
+    if [[ "$IS_WORK_DAY" == 'yes' ]]; then HYPE="$(pick "${HYPE_WORK[@]}")"; BEER="$(pick "${BEER_WORK[@]}")"
+    else HYPE="$(pick "${HYPE_OFF[@]}")"; BEER="$(pick "${BEER_OFF[@]}")"; fi
+    MSG="$(pick "${GREETINGS[@]}")
+
+📅 ${DATE_STR}
+${CYCLE_CONTEXT}
+
+${HYPE}
+
+${FOOTBALL_LINE}
+
+${BEER}
+
+__JOKE_BLOCK__
+
+${WEATHER_LINE}
+
+${TIP}
+
+<i>${QUIP}</i>
+
+⏰ ${NOW_HHMMSS} МСК"
+    ;;
+  afternoon)
+    if [[ "$IS_WORK_DAY" == 'yes' ]]; then MID="$(pick "${AFTERNOON_WORK[@]}")"
+    else MID="$(pick "${AFTERNOON_OFF[@]}")"; fi
+    BEER="$(pick "${BEER_AFTERNOON[@]}")"
+    MSG="$(pick "${AFTERNOON_OPENER[@]}")
+
+📅 ${DATE_STR} — ${CYCLE_CONTEXT}
+
+${MID}
+
+${FOOTBALL_LINE}
+
+${BEER}
+
+__JOKE_BLOCK__
+
+${WEATHER_LINE}
+
+${TIP}
+
+<i>${QUIP}</i>
+
+⏰ ${NOW_HHMMSS} МСК"
+    ;;
+  evening)
+    if [[ "$IS_WORK_DAY" == 'yes' ]]; then BEER="$(pick "${BEER_EVENING_WORK[@]}")"
+    else BEER="$(pick "${BEER_EVENING_OFF[@]}")"; fi
+    EVENING_Q="$(pick "${EVENING_QUESTION[@]}")"
+    MSG="$(pick "${EVENING_OPENER[@]}")
+
+${EVENING_Q}
+
+📅 ${DATE_STR} — ${CYCLE_CONTEXT}
+Завтра — ${TOMORROW}.${TOMORROW_FOOTBALL}
+
+${BEER}
+
+__JOKE_BLOCK__
+
+${WEATHER_LINE}
+
+${TIP}
+
+<i>${QUIP}</i>
+
+⏰ ${NOW_HHMMSS} МСК${MONTH_END}"
+    ;;
+esac
+
+# Pick a joke only if the COMPLETE photo caption remains within Telegram's limit.
+# If the base reminder is already too long, the joke is omitted rather than truncated.
+JOKE_BLOCK=''
+if [[ "$(caption_fits "$MSG")" == 'yes' ]]; then
+  for attempt in 1 2 3 4 5 6 7 8; do
+    JOKE_RAW="$(curl -fsS --connect-timeout 5 --max-time 8 \
+      'https://rzhunemogu.ru/api/randjson?CType=1' 2>/dev/null | jq -r '.content // empty' 2>/dev/null || true)"
+    [[ -n "$JOKE_RAW" ]] || continue
+    JOKE_ESCAPED="$(printf '%s' "$JOKE_RAW" | html_escape)"
+    CANDIDATE_BLOCK=$'😄 <b>Шутка дня:</b>\n'"${JOKE_ESCAPED}"
+    MSG_PREFIX="${MSG%%__JOKE_BLOCK__*}"
+    MSG_SUFFIX="${MSG#*__JOKE_BLOCK__}"
+    CANDIDATE_MSG="${MSG_PREFIX}${CANDIDATE_BLOCK}${MSG_SUFFIX}"
+    if [[ "$(caption_fits "$CANDIDATE_MSG")" == 'yes' ]]; then
+      JOKE_BLOCK="$CANDIDATE_BLOCK"
+      MSG="$CANDIDATE_MSG"
+      break
+    fi
+  done
+fi
+if [[ -z "$JOKE_BLOCK" ]]; then MSG="${MSG/__JOKE_BLOCK__/}"; fi
+
+# Telegram text message limit: 4096 UTF-16 code units after HTML parsing.
+TEXT_FITS="$(python3 - "$MSG" <<'PY_TEXT'
+import html, re, sys
+value = re.sub(r"</?[A-Za-z][^>]*>", "", sys.argv[1])
+value = html.unescape(value)
+print("yes" if len(value.encode("utf-16-le")) // 2 <= 4096 else "no")
+PY_TEXT
+)"
+if [[ "$TEXT_FITS" != 'yes' ]]; then
+  echo 'ERROR: generated message exceeds Telegram 4096-character text limit.' >&2
+  exit 1
+fi
+
+# Send to each recipient. A failed photo never prevents the text fallback.
+SEND_FAILED=0
+for CHAT_ID in "${RECIPIENT_CHAT_IDS[@]}"; do
+  if [[ "$(caption_fits "$MSG")" == 'yes' ]]; then
+    if ! send_photo_to_chat "$CHAT_ID" "$CAT_URL" "$MSG"; then
+      echo "Photo with caption failed for chat ${CHAT_ID}; trying text fallback." >&2
+      if ! send_message_to_chat "$CHAT_ID" "$MSG"; then SEND_FAILED=1; fi
+    fi
+  else
+    # The message is too long for a photo caption: send photo and full text separately.
+    if ! send_photo_to_chat "$CHAT_ID" "$CAT_URL" ''; then
+      echo "Photo failed for chat ${CHAT_ID}; continuing with text." >&2
+    fi
+    if ! send_message_to_chat "$CHAT_ID" "$MSG"; then SEND_FAILED=1; fi
+  fi
+done
+
+if (( SEND_FAILED != 0 )); then
+  echo 'ERROR: at least one recipient did not receive the text reminder.' >&2
+  exit 1
+fi
+printf 'Reminder completed successfully. mode=%s test=%s\n' "$MODE" "$IS_TEST_RUN"
