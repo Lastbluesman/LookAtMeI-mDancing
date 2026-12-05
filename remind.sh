@@ -3,6 +3,9 @@ set -e
 
 BASE_DATE="2026-11-16"
 FORCE_MODE="${1:-}"
+# Удаляем пробелы/переводы строк, чтобы случайный whitespace не ломал режим.
+FORCE_MODE="$(printf '%s' "$FORCE_MODE" | tr -d '[:space:]')"
+IS_TEST_RUN="no"
 
 # Проверяем обязательные секреты до любых внешних запросов.
 if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
@@ -10,7 +13,7 @@ if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
   exit 1
 fi
 if [ -z "${TELEGRAM_CHAT_ID:-}" ] && [ -z "${TELEGRAM_TESTER_CHAT_ID:-}" ]; then
-  echo "ERROR: both TELEGRAM_CHAT_ID and TELEGRAM_TESTER_CHAT_ID are empty." >&2
+  echo "ERROR: set TELEGRAM_CHAT_ID or TELEGRAM_TESTER_CHAT_ID in GitHub Secrets." >&2
   exit 1
 fi
 
@@ -41,9 +44,10 @@ echo "Today: $TODAY | MSK hour: $HOUR | dow: $DOW | cycle_pos: $CYCLE_POS | work
 echo "Slots (MSK): morning=$MORNING_H afternoon=$AFTERNOON_H evening=$EVENING_H"
 
 if [ -n "$FORCE_MODE" ]; then
-  # Режим test используется для ручного тестового запуска GitHub Actions.
+  # test отправляет утреннее тестовое сообщение только на TELEGRAM_TESTER_CHAT_ID.
   if [ "$FORCE_MODE" = "test" ]; then
     MODE="morning"
+    IS_TEST_RUN="yes"
   else
     MODE="$FORCE_MODE"
   fi
@@ -61,36 +65,32 @@ fi
 case "$MODE" in
   morning|afternoon|evening) ;;
   *)
-    echo "ERROR: unknown mode '$MODE'. Use morning, afternoon, evening or test." >&2
+    echo "ERROR: unknown mode '$MODE'. Use an empty value, morning, afternoon, evening or test." >&2
     exit 2
     ;;
 esac
+
+# В обычном режиме сохраняем прежнее поведение (основной чат и тестер).
+# В test-режиме не трогаем основной чат — только тестовый chat ID.
+if [ "$IS_TEST_RUN" = "yes" ]; then
+  if [ -z "${TELEGRAM_TESTER_CHAT_ID:-}" ]; then
+    echo "ERROR: test mode requires TELEGRAM_TESTER_CHAT_ID in GitHub Secrets." >&2
+    exit 1
+  fi
+  RECIPIENT_CHAT_IDS=("$TELEGRAM_TESTER_CHAT_ID")
+else
+  RECIPIENT_CHAT_IDS=()
+  if [ -n "${TELEGRAM_CHAT_ID:-}" ]; then
+    RECIPIENT_CHAT_IDS+=("$TELEGRAM_CHAT_ID")
+  fi
+  if [ -n "${TELEGRAM_TESTER_CHAT_ID:-}" ]; then
+    RECIPIENT_CHAT_IDS+=("$TELEGRAM_TESTER_CHAT_ID")
+  fi
+fi
+
+echo "Selected mode: ${MODE}; test run: ${IS_TEST_RUN}; recipients: ${#RECIPIENT_CHAT_IDS[@]}"
 
 # --- Отправка ---
 
 send_message() {
   local message="$1"
-  local cid response
-  local failed=0
-  for cid in "${TELEGRAM_CHAT_ID:-}" "${TELEGRAM_TESTER_CHAT_ID:-}"; do
-    [ -n "$cid" ] || continue
-    if ! response=$(curl -sS --connect-timeout 5 --max-time 20 \
-      -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-      --data-urlencode "chat_id=${cid}" \
-      --data-urlencode "text=${message}" \
-      --data-urlencode "parse_mode=HTML" 2>&1); then
-      echo "ERROR: sendMessage request failed for chat ${cid}: ${response}" >&2
-      failed=1
-      continue
-    fi
-    if ! echo "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
-      echo "ERROR: Telegram rejected sendMessage for chat ${cid}: ${response}" >&2
-      failed=1
-    else
-      echo "sendMessage OK for chat ${cid}"
-    fi
-  done
-  return "$failed"
-}
-
-send_photo() {
