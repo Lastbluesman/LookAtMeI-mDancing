@@ -1,105 +1,96 @@
-${BEER}
+#!/bin/bash
+set -e
 
-__JOKE_BLOCK__
+BASE_DATE="2026-11-16"
+FORCE_MODE="${1:-}"
 
-${WEATHER_LINE}
+TODAY=$(TZ=Europe/Moscow date +%Y-%m-%d)
+NOW_HHMMSS=$(TZ=Europe/Moscow date +%H:%M:%S)
+DOW=$(TZ=Europe/Moscow date +%u)
+HOUR=$(TZ=Europe/Moscow date +%-H)
+SEED=$(TZ=Europe/Moscow date +%Y%m%d)
+DAY_NUM=$(TZ=Europe/Moscow date +%-d)
+MONTH_NUM=$(TZ=Europe/Moscow date +%-m)
 
-${TIP}
+DAYS_SINCE=$(( ( $(date -d "$TODAY" +%s) - $(date -d "$BASE_DATE" +%s) ) / 86400 ))
+CYCLE_POS=$(( (DAYS_SINCE % 6 + 6) % 6 ))
+if [ $CYCLE_POS -lt 3 ]; then IS_WORK_DAY="yes"; else IS_WORK_DAY="no"; fi
 
-<i>${QUIP}</i>
+MORNING_H=$(echo "$SEED 1"   | awk '{srand($1+$2); print 8+int(rand()*3)}')
+AFTERNOON_H=$(echo "$SEED 2" | awk '{srand($1+$2); print 13+int(rand()*3)}')
+EVENING_H=$(echo "$SEED 3"   | awk '{srand($1+$2); print 20+int(rand()*2)}')
 
-⏰ ${NOW_HHMMSS} МСК"
+echo "Today: $TODAY | MSK hour: $HOUR | dow: $DOW | cycle_pos: $CYCLE_POS | work: $IS_WORK_DAY"
+echo "Slots (MSK): morning=$MORNING_H afternoon=$AFTERNOON_H evening=$EVENING_H"
 
-    ;;
-
-  afternoon)
-    if [ "$IS_WORK_DAY" = "yes" ]; then
-      MID="$(pick "${AFTERNOON_WORK[@]}")"
-      BEER="$(pick "${BEER_AFTERNOON[@]}")"
-    else
-      MID="$(pick "${AFTERNOON_OFF[@]}")"
-      BEER="$(pick "${BEER_AFTERNOON[@]}")"
-    fi
-
-    MSG="$(pick "${AFTERNOON_OPENER[@]}")
-
-📅 ${DATE_STR} — ${CYCLE_CONTEXT}
-
-${MID}
-
-${FOOTBALL_LINE}
-
-${BEER}
-
-__JOKE_BLOCK__
-
-${WEATHER_LINE}
-
-${TIP}
-
-<i>${QUIP}</i>
-
-⏰ ${NOW_HHMMSS} МСК"
-
-    ;;
-
-  evening)
-    if [ "$IS_WORK_DAY" = "yes" ]; then BEER="$(pick "${BEER_EVENING_WORK[@]}")"
-    else BEER="$(pick "${BEER_EVENING_OFF[@]}")"; fi
-
-    MSG="$(pick "${EVENING_OPENER[@]}")
-
-$(pick "${EVENING_QUESTION[@]}")
-
-📅 ${DATE_STR} — ${CYCLE_CONTEXT}
-Завтра — ${TOMORROW}.${TOMORROW_FOOTBALL}
-
-${BEER}
-
-__JOKE_BLOCK__
-
-${WEATHER_LINE}
-
-${TIP}
-
-<i>${QUIP}</i>
-
-⏰ ${NOW_HHMMSS} МСК${MONTH_END}"
-
-    ;;
-esac
-
-# Подбираем шутку целиком: если подпись с ней превышает лимит Telegram,
-# запрашиваем следующую. Ничего не обрезаем. Если подходящей нет — пропускаем шутку.
-JOKE_BLOCK=""
-for attempt in $(seq 1 12); do
-  JOKE_RAW=$(curl -fsS --connect-timeout 4 --max-time 8 \
-    "https://rzhunemogu.ru/api/randjson?CType=1" 2>/dev/null \
-    | jq -r '.content // empty' 2>/dev/null || true)
-
-  [ -z "$JOKE_RAW" ] && continue
-  JOKE_ESCAPED=$(html_escape "$JOKE_RAW")
-  CANDIDATE_BLOCK="😄 <b>Шутка дня:</b>
-${JOKE_ESCAPED}"
-  CANDIDATE_MSG="${MSG/__JOKE_BLOCK__/$CANDIDATE_BLOCK}"
-
-  if [ "$(caption_fits "$CANDIDATE_MSG")" = "yes" ]; then
-    JOKE_BLOCK="$CANDIDATE_BLOCK"
-    MSG="$CANDIDATE_MSG"
-    break
-  fi
-done
-
-# Если ни одна шутка не поместилась, отправляем сообщение без неё.
-if [ -z "$JOKE_BLOCK" ]; then
-  MSG="${MSG/__JOKE_BLOCK__/}"
-fi
-
-# Если даже сообщение без шутки длиннее подписи к фото, отправляем фото
-# отдельно, а текст — отдельным сообщением (лимит обычного сообщения 4096).
-if [ "$(caption_fits "$MSG")" = "yes" ]; then
-  send_photo "$CAT_URL" "$MSG"
+if [ -n "$FORCE_MODE" ]; then
+  MODE="$FORCE_MODE"
+elif [ "$HOUR" -eq "$MORNING_H" ]; then
+  MODE="morning"
+elif [ "$HOUR" -eq "$AFTERNOON_H" ]; then
+  MODE="afternoon"
+elif [ "$HOUR" -eq "$EVENING_H" ]; then
+  MODE="evening"
 else
-  send_photo "$CAT_URL" ""
-  send_message "$MSG"
+  echo "Not a reminder hour. Skipping."
+  exit 0
 fi
+
+# --- Отправка ---
+
+send_message() {
+  for cid in "${TELEGRAM_CHAT_ID}" "${TELEGRAM_TESTER_CHAT_ID}"; do
+    if [ -n "$cid" ]; then
+      curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+        --data-urlencode "chat_id=${cid}" \
+        --data-urlencode "text=$1" \
+        --data-urlencode "parse_mode=HTML"
+    fi
+  done
+}
+
+send_photo() {
+  local photo_url="$1"
+  local caption="$2"
+  for cid in "${TELEGRAM_CHAT_ID}" "${TELEGRAM_TESTER_CHAT_ID}"; do
+    if [ -n "$cid" ]; then
+      local resp
+      resp=$(curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto" \
+        -F "chat_id=${cid}" \
+        -F "photo=${photo_url}" \
+        -F "caption=${caption}" \
+        -F "parse_mode=HTML")
+      if ! echo "$resp" | grep -q '"ok":true'; then
+        echo "sendPhoto failed for $cid, falling back to text"
+        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+          --data-urlencode "chat_id=${cid}" \
+          --data-urlencode "text=${caption}" \
+          --data-urlencode "parse_mode=HTML" >/dev/null
+      fi
+    fi
+  done
+}
+
+pick() {
+  local arr=("$@")
+  echo "${arr[$((RANDOM % ${#arr[@]}))]}"
+}
+
+# --- Дата и день недели ---
+
+DOW_NAMES=("Понедельник" "Вторник" "Среда" "Четверг" "Пятница" "Суббота" "Воскресенье")
+MONTHS=("января" "февраля" "марта" "апреля" "мая" "июня" "июля" "августа" "сентября" "октября" "ноября" "декабря")
+DAY_NAME="${DOW_NAMES[$((DOW-1))]}"
+MONTH_NAME="${MONTHS[$((MONTH_NUM-1))]}"
+DATE_STR="${DAY_NAME}, ${DAY_NUM} ${MONTH_NAME}"
+
+# --- Пулы фраз ---
+
+GREETINGS=(
+  "☀️ Хорошего дня!"
+  "🌅 Доброе утро, боец."
+  "👋 Новый день — новые возможности."
+  "☕ Утро. Кофе. Поехали."
+  "🌞 Подъём — день уже начался."
+  "🔥 Просыпайся, день ждёт."
+  "🌤 С добрым утром. Ты справишься."
