@@ -4,6 +4,23 @@ set -e
 BASE_DATE="2026-11-16"
 FORCE_MODE="${1:-}"
 
+# Проверяем обязательные секреты до любых внешних запросов.
+if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
+  echo "ERROR: TELEGRAM_BOT_TOKEN is empty or not configured in GitHub Secrets." >&2
+  exit 1
+fi
+if [ -z "${TELEGRAM_CHAT_ID:-}" ] && [ -z "${TELEGRAM_TESTER_CHAT_ID:-}" ]; then
+  echo "ERROR: both TELEGRAM_CHAT_ID and TELEGRAM_TESTER_CHAT_ID are empty." >&2
+  exit 1
+fi
+
+for cmd in curl jq python3; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "ERROR: required command '$cmd' is not installed." >&2
+    exit 1
+  fi
+done
+
 TODAY=$(TZ=Europe/Moscow date +%Y-%m-%d)
 NOW_HHMMSS=$(TZ=Europe/Moscow date +%H:%M:%S)
 DOW=$(TZ=Europe/Moscow date +%u)
@@ -24,7 +41,12 @@ echo "Today: $TODAY | MSK hour: $HOUR | dow: $DOW | cycle_pos: $CYCLE_POS | work
 echo "Slots (MSK): morning=$MORNING_H afternoon=$AFTERNOON_H evening=$EVENING_H"
 
 if [ -n "$FORCE_MODE" ]; then
-  MODE="$FORCE_MODE"
+  # Режим test используется для ручного тестового запуска GitHub Actions.
+  if [ "$FORCE_MODE" = "test" ]; then
+    MODE="morning"
+  else
+    MODE="$FORCE_MODE"
+  fi
 elif [ "$HOUR" -eq "$MORNING_H" ]; then
   MODE="morning"
 elif [ "$HOUR" -eq "$AFTERNOON_H" ]; then
@@ -36,61 +58,39 @@ else
   exit 0
 fi
 
+case "$MODE" in
+  morning|afternoon|evening) ;;
+  *)
+    echo "ERROR: unknown mode '$MODE'. Use morning, afternoon, evening or test." >&2
+    exit 2
+    ;;
+esac
+
 # --- Отправка ---
 
 send_message() {
-  for cid in "${TELEGRAM_CHAT_ID}" "${TELEGRAM_TESTER_CHAT_ID}"; do
-    if [ -n "$cid" ]; then
-      curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-        --data-urlencode "chat_id=${cid}" \
-        --data-urlencode "text=$1" \
-        --data-urlencode "parse_mode=HTML"
+  local message="$1"
+  local cid response
+  local failed=0
+  for cid in "${TELEGRAM_CHAT_ID:-}" "${TELEGRAM_TESTER_CHAT_ID:-}"; do
+    [ -n "$cid" ] || continue
+    if ! response=$(curl -sS --connect-timeout 5 --max-time 20 \
+      -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+      --data-urlencode "chat_id=${cid}" \
+      --data-urlencode "text=${message}" \
+      --data-urlencode "parse_mode=HTML" 2>&1); then
+      echo "ERROR: sendMessage request failed for chat ${cid}: ${response}" >&2
+      failed=1
+      continue
+    fi
+    if ! echo "$response" | jq -e '.ok == true' >/dev/null 2>&1; then
+      echo "ERROR: Telegram rejected sendMessage for chat ${cid}: ${response}" >&2
+      failed=1
+    else
+      echo "sendMessage OK for chat ${cid}"
     fi
   done
+  return "$failed"
 }
 
 send_photo() {
-  local photo_url="$1"
-  local caption="$2"
-  for cid in "${TELEGRAM_CHAT_ID}" "${TELEGRAM_TESTER_CHAT_ID}"; do
-    if [ -n "$cid" ]; then
-      local resp
-      resp=$(curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto" \
-        -F "chat_id=${cid}" \
-        -F "photo=${photo_url}" \
-        -F "caption=${caption}" \
-        -F "parse_mode=HTML")
-      if ! echo "$resp" | grep -q '"ok":true'; then
-        echo "sendPhoto failed for $cid, falling back to text"
-        curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
-          --data-urlencode "chat_id=${cid}" \
-          --data-urlencode "text=${caption}" \
-          --data-urlencode "parse_mode=HTML" >/dev/null
-      fi
-    fi
-  done
-}
-
-pick() {
-  local arr=("$@")
-  echo "${arr[$((RANDOM % ${#arr[@]}))]}"
-}
-
-# --- Дата и день недели ---
-
-DOW_NAMES=("Понедельник" "Вторник" "Среда" "Четверг" "Пятница" "Суббота" "Воскресенье")
-MONTHS=("января" "февраля" "марта" "апреля" "мая" "июня" "июля" "августа" "сентября" "октября" "ноября" "декабря")
-DAY_NAME="${DOW_NAMES[$((DOW-1))]}"
-MONTH_NAME="${MONTHS[$((MONTH_NUM-1))]}"
-DATE_STR="${DAY_NAME}, ${DAY_NUM} ${MONTH_NAME}"
-
-# --- Пулы фраз ---
-
-GREETINGS=(
-  "☀️ Хорошего дня!"
-  "🌅 Доброе утро, боец."
-  "👋 Новый день — новые возможности."
-  "☕ Утро. Кофе. Поехали."
-  "🌞 Подъём — день уже начался."
-  "🔥 Просыпайся, день ждёт."
-  "🌤 С добрым утром. Ты справишься."
